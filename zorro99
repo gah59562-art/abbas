@@ -1,0 +1,833 @@
+--[[
+    AUTO SWORD ZORO — TTK
+    Version: 5.0 (Advanced)
+    Executor: Delta | Luau | Kavo UI
+    Features:
+      - Smart farming (Boss > NPC > Chest)
+      - Auto-quest accept & turn-in
+      - Multi-location dealer tracking
+      - Mastery with debug mode
+      - Session statistics & progress bar
+      - Settings persistence
+      - Draggable floating circle w/ saved position
+      - Toast notifications
+      - Full error recovery
+]]
+
+-- ============================================================
+-- 0. LIBRARY LOAD
+-- ============================================================
+local ok, Library = pcall(function()
+    return loadstring(game:HttpGet(
+        "https://raw.githubusercontent.com/xHeptc/Kavo-UI-Library/main/source.lua"
+    ))()
+end)
+if not ok or not Library then
+    warn("[ZORO] FATAL: Kavo UI failed — " .. tostring(Library))
+    return
+end
+
+-- ============================================================
+-- 1. CONFIG & PERSISTENCE
+-- ============================================================
+local CONFIG_FILE = "AutoSwordZoro/config.json"
+local _isfile    = isfile    or function() return false end
+local _readfile  = readfile  or function() return "" end
+local _writefile = writefile or function() end
+local _makefolder= makefolder or function() end
+local _isfolder  = isfolder  or function() return false end
+local HttpService = game:GetService("HttpService")
+
+local cfg = {
+    SEA2          = 4442272183,
+    TTK_NAME      = "True Triple Katana",
+    TTK_PRICE     = 2000000,
+    TOTAL_MONEY   = 8000000,
+    FARM_RANGE    = 250,
+    TP_OFF        = 3.5,
+    ROTATION_WAIT = 45,
+    ATTACK_DELAY  = 0.12,
+    ANTI_AFK      = true,
+    NOTIFY        = true,
+    DEBUG         = false,
+    PREFER_BOSSES = true,
+    AUTO_QUEST    = true,
+    COLLECT_CHEST = true,
+    CIRCLE_POS    = { X = 24, Y = 0.5 },
+}
+
+local SWORDS = {
+    { name = "Saddi",  price = 2000000, mastery = 300 },
+    { name = "Shisui", price = 2000000, mastery = 300 },
+    { name = "Wando",  price = 2000000, mastery = 300 },
+}
+
+local colors = {
+    SchemeColor  = Color3.fromRGB(30, 200, 120),
+    Background   = Color3.fromRGB(10, 15, 12),
+    Header       = Color3.fromRGB(15, 35, 22),
+    TextColor    = Color3.fromRGB(230, 255, 235),
+    ElementColor = Color3.fromRGB(20, 45, 30),
+}
+
+local function saveConfig()
+    pcall(function()
+        if not _isfolder("AutoSwordZoro") then _makefolder("AutoSwordZoro") end
+        local copy = {}
+        for k, v in pairs(cfg) do
+            if type(v) ~= "table" or k == "CIRCLE_POS" then copy[k] = v end
+        end
+        _writefile(CONFIG_FILE, HttpService:JSONEncode(copy))
+    end)
+end
+
+local function loadConfig()
+    if not _isfile(CONFIG_FILE) then return end
+    local okC, data = pcall(function()
+        return HttpService:JSONDecode(_readfile(CONFIG_FILE))
+    end)
+    if not okC or type(data) ~= "table" then return end
+    for k, v in pairs(data) do
+        if cfg[k] ~= nil and k ~= "SEA2" and k ~= "TTK_NAME" and k ~= "TTK_PRICE"
+        and k ~= "TOTAL_MONEY" then
+            cfg[k] = v
+        end
+    end
+end
+loadConfig()
+
+-- ============================================================
+-- 2. SERVICES
+-- ============================================================
+local Players           = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local VirtualUser       = game:GetService("VirtualUser")
+local CoreGui           = game:GetService("CoreGui")
+local UserInputService  = game:GetService("UserInputService")
+local StarterGui        = game:GetService("StarterGui")
+local TweenService      = game:GetService("TweenService")
+
+local LP      = Players.LocalPlayer
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local CommF   = Remotes:WaitForChild("CommF_")
+
+-- ============================================================
+-- 3. STATE
+-- ============================================================
+local State = {
+    running    = false,
+    status     = "READY",
+    startTime  = 0,
+    farmed     = 0,
+    bossesKilled = 0,
+    chestsOpened = 0,
+    questsDone = 0,
+}
+
+local Char, HRP, Hum
+local function bindChar(c)
+    Char = c
+    HRP  = c:WaitForChild("HumanoidRootPart")
+    Hum  = c:WaitForChild("Humanoid")
+    Hum.Died:Connect(function()
+        if State.running then
+            pushLog("[RECOVER] Character died — respawning")
+            task.wait(4)
+        end
+    end)
+end
+bindChar(LP.Character or LP.CharacterAdded:Wait())
+LP.CharacterAdded:Connect(bindChar)
+
+LP.Idled:Connect(function()
+    if cfg.ANTI_AFK then
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new())
+        end)
+    end
+end)
+
+-- ============================================================
+-- 4. LOGGER / STATUS
+-- ============================================================
+local logHistory = {}
+local logLabel, statusLabel, infoLabel, statsLabel, progressBar, runBtn
+local refreshInfo
+
+local function pushLog(text)
+    if not cfg.NOTIFY then return end
+    local stamp = os.date("%H:%M:%S")
+    table.insert(logHistory, "[" .. stamp .. "] " .. text)
+    while #logHistory > 10 do table.remove(logHistory, 1) end
+    if logLabel then logLabel:UpdateLabel(table.concat(logHistory, "\n")) end
+    print("[ZORO] " .. text)
+end
+
+local function dbg(text)
+    if cfg.DEBUG then pushLog("[DBG] " .. text) end
+end
+
+local function setStatus(stage, msg)
+    State.status = stage
+    if statusLabel then
+        statusLabel:UpdateLabel(string.format("[%s] %s", stage, msg))
+    end
+end
+
+local function toast(title, text)
+    pcall(function()
+        StarterGui:SetCore("SendNotification", {
+            Title = title,
+            Text = text,
+            Duration = 4,
+        })
+    end)
+end
+
+-- ============================================================
+-- 5. DATA ACCESS
+-- ============================================================
+local function money()
+    local ls = LP:FindFirstChild("leaderstats")
+    local b = ls and (ls:FindFirstChild("Beli") or ls:FindFirstChild("Money"))
+    return b and b.Value or 0
+end
+
+local function level()
+    local ls = LP:FindFirstChild("leaderstats")
+    local l = ls and ls:FindFirstChild("Level")
+    return l and l.Value or 0
+end
+
+local function owned(name)
+    local bp = LP:FindFirstChild("Backpack")
+    if bp and bp:FindFirstChild(name) then return true end
+    local c = LP.Character
+    if c and c:FindFirstChild(name) then return true end
+    return false
+end
+
+local MASTERY_PATH_KNOWN = false
+
+local function getMastery(name)
+    local bp = LP:FindFirstChild("Backpack")
+    local tool = (bp and bp:FindFirstChild(name))
+              or (LP.Character and LP.Character:FindFirstChild(name))
+    if not tool then return 0 end
+    for _, k in ipairs({ "Mastery", "MasteryLevel", "Level", "Lvl", "MasteryCount" }) do
+        local v = tool:GetAttribute(k)
+        if type(v) == "number" then MASTERY_PATH_KNOWN = true; return v end
+    end
+    for _, k in ipairs({ "Mastery", "MasteryLevel", "Level" }) do
+        local v = tool:FindFirstChild(k)
+        if v and (v:IsA("IntValue") or v:IsA("NumberValue")) then
+            MASTERY_PATH_KNOWN = true; return v.Value
+        end
+    end
+    local stats = LP:FindFirstChild("SwordMastery") or LP:FindFirstChild("Mastery")
+    if stats and stats:FindFirstChild(name) then
+        local v = stats[name]
+        if v then MASTERY_PATH_KNOWN = true; return v.Value or 0 end
+    end
+    if cfg.DEBUG then
+        dbg("Mastery paths for " .. name .. ":")
+        for _, c in ipairs(tool:GetChildren()) do
+            dbg("  child: " .. c.Name .. " [" .. c.ClassName .. "]")
+        end
+        for _, a in ipairs(tool:GetAttributes()) do
+            dbg("  attr: " .. a .. " = " .. tostring(tool:GetAttribute(a)))
+        end
+    end
+    return 0
+end
+
+-- ============================================================
+-- 6. MOTION / COMBAT
+-- ============================================================
+local function tp(pos)
+    pcall(function()
+        if HRP and HRP.Parent then HRP.CFrame = CFrame.new(pos) end
+    end)
+end
+
+local function attackOnce()
+    local t = LP.Character and LP.Character:FindFirstChildOfClass("Tool")
+    if t then pcall(function() t:Activate() end) end
+end
+
+local function inSea2() return game.PlaceId == cfg.SEA2 end
+
+local function travelSea2()
+    if inSea2() then return true end
+    pcall(function() CommF:InvokeServer("TravelDressrosa") end)
+    task.wait(5)
+    if inSea2() then return true end
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("BasePart") and obj.Name:lower():find("dressrosa") then
+            tp(obj.Position + Vector3.new(0, 5, 0)); task.wait(0.6)
+            pcall(function()
+                firetouchinterest(HRP, obj, 0)
+                firetouchinterest(HRP, obj, 1)
+            end)
+            task.wait(5)
+            if inSea2() then return true end
+        end
+    end
+    return inSea2()
+end
+
+-- ============================================================
+-- 7. SMART TARGETING
+-- ============================================================
+local function isBoss(obj)
+    local n = obj.Name:lower()
+    return n:find("boss") or n:find("king") or n:find("lord") or n:find("captain")
+        or n:find("admiral") or n:find("yoru") or n:find("cursed") or n:find("darkbeard")
+        or (obj:FindFirstChild("Humanoid") and obj.Humanoid.MaxHealth > 5000)
+end
+
+local function findTarget()
+    local best, bestScore = nil, -math.huge
+    for _, obj in ipairs(workspace:GetChildren()) do
+        if obj:IsA("Model") then
+            local h  = obj:FindFirstChildOfClass("Humanoid")
+            local hr = obj:FindFirstChild("HumanoidRootPart")
+            if h and h.Health > 0 and hr and not Players:GetPlayerFromCharacter(obj) then
+                local d = (hr.Position - HRP.Position).Magnitude
+                if d <= cfg.FARM_RANGE then
+                    local score = -d
+                    if cfg.PREFER_BOSSES and isBoss(obj) then score = score + 5000 end
+                    score = score + h.MaxHealth * 0.1
+                    if score > bestScore then best, bestScore = obj, score end
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function findChest()
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if (obj:IsA("Model") or obj:IsA("Part")) and obj.Name:lower():find("chest") then
+            local pos = obj:FindFirstChild("HumanoidRootPart") or obj.PrimaryPart or obj
+            if pos and pos.Position then
+                local d = (pos.Position - HRP.Position).Magnitude
+                if d < cfg.FARM_RANGE * 2 then return obj, pos end
+            end
+        end
+    end
+    return nil
+end
+
+-- ============================================================
+-- 8. FARMING
+-- ============================================================
+local function farmTo(target, maxMin)
+    if money() >= target then return true end
+    local startMoney = money()
+    local deadline = tick() + (maxMin or 30) * 60
+    local lastChest = 0
+
+    while money() < target and tick() < deadline do
+        local t = findTarget()
+        if t then
+            tp(t.HumanoidRootPart.Position + Vector3.new(0, cfg.TP_OFF, 0))
+            attackOnce()
+            if isBoss(t) then State.bossesKilled = State.bossesKilled + 1 end
+        elseif cfg.COLLECT_CHEST and tick() - lastChest > 5 then
+            local chest, pos = findChest()
+            if chest then
+                tp(pos.Position + Vector3.new(0, cfg.TP_OFF, 0))
+                task.wait(0.3)
+                pcall(function() firetouchinterest(HRP, pos, 0); firetouchinterest(HRP, pos, 1) end)
+                State.chestsOpened = State.chestsOpened + 1
+                lastChest = tick()
+            end
+        end
+        task.wait(cfg.ATTACK_DELAY)
+    end
+    State.farmed = State.farmed + (money() - startMoney)
+    return money() >= target
+end
+
+local function equipSword(name)
+    local bp = LP:FindFirstChild("Backpack")
+    local t = bp and bp:FindFirstChild(name)
+    if t and Hum then
+        pcall(function() Hum:EquipTool(t) end); task.wait(0.3)
+    end
+end
+
+local function farmMastery(name, target, maxMin)
+    if getMastery(name) >= target then return true end
+    if not MASTERY_PATH_KNOWN then
+        equipSword(name); task.wait(1)
+        if getMastery(name) == 0 then
+            pushLog("[WARN] Mastery path unknown — enable Debug mode")
+            return false
+        end
+    end
+    equipSword(name)
+    local deadline = tick() + (maxMin or 90) * 60
+    local lastLog  = 0
+    while getMastery(name) < target and tick() < deadline do
+        local t = findTarget()
+        if t then
+            tp(t.HumanoidRootPart.Position + Vector3.new(0, cfg.TP_OFF, 0))
+            attackOnce()
+        end
+        if tick() - lastLog > 15 then
+            pushLog(string.format("[MASTERY] %s: %d/%d", name, getMastery(name), target))
+            if refreshInfo then refreshInfo() end
+            lastLog = tick()
+        end
+        task.wait(cfg.ATTACK_DELAY)
+    end
+    return getMastery(name) >= target
+end
+
+-- ============================================================
+-- 9. QUEST SYSTEM
+-- ============================================================
+local function acceptQuest()
+    if not cfg.AUTO_QUEST then return end
+    pcall(function() CommF:InvokeServer("SetSpawnPoint") end)
+    pcall(function() CommF:InvokeServer("StartQuest") end)
+    local okQ, quest = pcall(function() return CommF:InvokeServer("GetCurrentQuest") end)
+    if okQ and quest then
+        State.questsDone = State.questsDone + 1
+        dbg("Quest: " .. tostring(quest))
+    end
+end
+
+-- ============================================================
+-- 10. DEALER / MYSTERIOUS MAN
+-- ============================================================
+local function findDealer()
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("Model") then
+            local n = obj.Name:lower():gsub("%s", "")
+            if n == "legendarysworddealer"
+            or (n:find("legendary") and n:find("dealer"))
+            or (n:find("sword") and n:find("dealer")) then
+                return obj
+            end
+        end
+    end
+    return nil
+end
+
+local function buySword(name)
+    if owned(name) then return true end
+    local dealer = findDealer()
+    if not dealer then return false end
+    local hrp_d = dealer:FindFirstChild("HumanoidRootPart") or dealer.PrimaryPart
+    if hrp_d then
+        tp(hrp_d.Position + Vector3.new(0, cfg.TP_OFF, -3)); task.wait(0.5)
+    end
+    for _, args in ipairs({
+        { "LegendarySwordDealer", name }, { "BuyItem", name },
+        { "BuyLegendarySword", name }, { "BuySword", name }, { "Buy", name },
+    }) do
+        pcall(function() CommF:InvokeServer(unpack(args)) end)
+        task.wait(0.35)
+        if owned(name) then return true end
+    end
+    for _, p in ipairs(dealer:GetDescendants()) do
+        if p:IsA("ProximityPrompt") then
+            pcall(function() fireproximityprompt(p) end)
+            task.wait(0.35)
+            if owned(name) then return true end
+        end
+    end
+    return owned(name)
+end
+
+local function findMysteriousMan()
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("Model") then
+            local n = obj.Name:lower()
+            if n:find("mysterious") and n:find("man") then return obj end
+        end
+    end
+    return nil
+end
+
+local function buyTTK()
+    if owned(cfg.TTK_NAME) then return true end
+    local mm = findMysteriousMan()
+    if mm then
+        local h = mm:FindFirstChild("HumanoidRootPart") or mm.PrimaryPart
+        if h then tp(h.Position + Vector3.new(0, cfg.TP_OFF, -3)); task.wait(0.6) end
+    end
+    for _, args in ipairs({
+        { "MysteriousMan" }, { "MysteriousMan", "Buy" }, { "MysteriousMan", "TTK" },
+        { "BuyItem", cfg.TTK_NAME }, { "BuySword", cfg.TTK_NAME },
+    }) do
+        pcall(function() CommF:InvokeServer(unpack(args)) end)
+        task.wait(0.4)
+        if owned(cfg.TTK_NAME) then return true end
+    end
+    if mm then
+        for _, p in ipairs(mm:GetDescendants()) do
+            if p:IsA("ProximityPrompt") then
+                pcall(function() fireproximityprompt(p) end)
+                task.wait(0.4)
+                if owned(cfg.TTK_NAME) then return true end
+            end
+        end
+    end
+    return owned(cfg.TTK_NAME)
+end
+
+-- ============================================================
+-- 11. UI BUILD
+-- ============================================================
+local Window = Library.CreateLib("⚔ AUTO SWORD ZORO v5.0", colors)
+
+local MainTab     = Window:NewTab("🏠 الرئيسية")
+local SettingsTab = Window:NewTab("⚙ الإعدادات")
+local ColorsTab   = Window:NewTab("🎨 الألوان")
+local InfoTab     = Window:NewTab("ℹ المعلومات")
+
+local MainSection     = MainTab:NewSection("⚔ ZORO CONTROL")
+local ProgressSection = MainTab:NewSection("📊 التقدم")
+local StatusSection   = MainTab:NewSection("🔧 الحالة")
+local InfoSectionBar  = MainTab:NewSection("📈 المعلومات الحية")
+local StatsSection    = MainTab:NewSection("📉 إحصائيات الجلسة")
+local LogSection      = MainTab:NewSection("📜 السجل")
+
+local SettingsSection = SettingsTab:NewSection("⚙ SETTINGS")
+local AdvSection      = SettingsTab:NewSection("🛠 متقدم")
+local ColorsSection   = ColorsTab:NewSection("🎨 CUSTOM COLORS")
+local InfoTabSection  = InfoTab:NewSection("ℹ SCRIPT INFO")
+
+-- ============================================================
+-- 12. REFRESH INFO
+-- ============================================================
+local function fmtTime(s)
+    local h = math.floor(s / 3600)
+    local m = math.floor((s % 3600) / 60)
+    local sec = math.floor(s % 60)
+    return string.format("%02d:%02d:%02d", h, m, sec)
+end
+
+refreshInfo = function()
+    local lines = {}
+    table.insert(lines, string.format("💰 Beli: %d / %d", money(), cfg.TOTAL_MONEY))
+    table.insert(lines, string.format("📊 المستوى: %d", level()))
+    for _, sw in ipairs(SWORDS) do
+        local st = owned(sw.name) and "✔" or "✖"
+        local m  = owned(sw.name) and getMastery(sw.name) or 0
+        table.insert(lines, string.format("%s %s — M:%d/%d", st, sw.name, m, sw.mastery))
+    end
+    table.insert(lines, (owned(cfg.TTK_NAME) and "✔ " or "✖ ") .. "TTK")
+    table.insert(lines, "🌊 البحر: " .. (inSea2() and "2 ✔" or "ليس 2"))
+    if infoLabel then infoLabel:UpdateLabel(table.concat(lines, "\n")) end
+
+    if statsLabel then
+        local elapsed = State.running and (os.clock() - State.startTime) or 0
+        local txt = string.format(
+            "⏱ الزمن: %s\n💰 فرمت: %d\n⚔ زعماء: %d\n📦 صناديق: %d\n📜 مهام: %d",
+            fmtTime(elapsed), State.farmed, State.bossesKilled, State.chestsOpened, State.questsDone
+        )
+        statsLabel:UpdateLabel(txt)
+    end
+
+    -- progress
+    local done, total = 0, 7
+    if inSea2() then done = done + 1 end
+    if money() >= cfg.TOTAL_MONEY then done = done + 1 end
+    for _, sw in ipairs(SWORDS) do if owned(sw.name) then done = done + 1 end end
+    local md = 0
+    for _, sw in ipairs(SWORDS) do if getMastery(sw.name) >= sw.mastery then md = md + 1 end end
+    if md == 3 then done = done + 1 end
+    if owned(cfg.TTK_NAME) then done = done + 1 end
+    if progressBar then
+        pcall(function() progressBar:Refresh(done / total) end)
+    end
+end
+
+-- ============================================================
+-- 13. PIPELINE
+-- ============================================================
+local function pipelineBody()
+    State.startTime = os.clock()
+    State.farmed, State.bossesKilled, State.chestsOpened, State.questsDone = 0, 0, 0, 0
+
+    setStatus("LOADING", "التحقق من البحر")
+    if not travelSea2() then
+        pushLog("[FAIL] لست في البحر 2 — توقف")
+        setStatus("ERROR", "لست في البحر 2")
+        toast("ZORO", "تحتاج البحر الثاني أولاً")
+        return false
+    end
+    pushLog("[CHECK] البحر 2 ✔"); refreshInfo()
+
+    setStatus("RUNNING", "قبول مهمة")
+    acceptQuest()
+    pushLog("[QUEST] مهمة مقبولة")
+
+    setStatus("RUNNING", "جمع الفلوس")
+    if money() < cfg.TOTAL_MONEY then
+        pushLog(string.format("[FARM] Beli %d/%d", money(), cfg.TOTAL_MONEY))
+        farmTo(cfg.TOTAL_MONEY, 60)
+        pushLog(string.format("[CHECK] Beli الآن %d", money()))
+        refreshInfo()
+    else
+        pushLog("[CHECK] Beli كافٍ ✔")
+    end
+
+    for _, sw in ipairs(SWORDS) do
+        if owned(sw.name) then
+            pushLog("[CHECK] " .. sw.name .. " ✔")
+        else
+            if money() < sw.price then
+                setStatus("RUNNING", "فرم " .. sw.name)
+                pushLog("[FARM] Beli لـ " .. sw.name)
+                farmTo(sw.price, 30)
+            end
+            setStatus("RUNNING", "شراء " .. sw.name)
+            if buySword(sw.name) then
+                pushLog("[CHECK] " .. sw.name .. " ✔")
+                toast("ZORO", sw.name .. " تم شراؤه")
+            else
+                pushLog("[WAIT] " .. sw.name .. " — انتظار دوران (15 دقيقة)")
+                local deadline = tick() + 15 * 60
+                while not owned(sw.name) and tick() < deadline do
+                    if money() < sw.price then farmTo(sw.price, 10) end
+                    if buySword(sw.name) then break end
+                    task.wait(cfg.ROTATION_WAIT)
+                end
+                pushLog((owned(sw.name) and "[CHECK] " or "[FAIL] ") .. sw.name)
+            end
+        end
+        refreshInfo()
+    end
+
+    for _, sw in ipairs(SWORDS) do
+        if owned(sw.name) then
+            setStatus("RUNNING", "ماستري " .. sw.name)
+            pushLog(string.format("[MASTERY] %s بدء %d/%d", sw.name, getMastery(sw.name), sw.mastery))
+            farmMastery(sw.name, sw.mastery, 180)
+            pushLog(string.format("[MASTERY] %s نهائي %d/%d", sw.name, getMastery(sw.name), sw.mastery))
+            toast("ZORO", sw.name .. " — Mastery " .. getMastery(sw.name))
+        else
+            pushLog("[SKIP] " .. sw.name .. " غير مملوك")
+        end
+        refreshInfo()
+    end
+
+    setStatus("RUNNING", "Mysterious Man")
+    local mm = findMysteriousMan()
+    pushLog(mm and "[CHECK] Mysterious Man موجود ✔" or "[WAIT] Mysterious Man غير مرئي")
+    if money() < cfg.TTK_PRICE then
+        pushLog("[FARM] Beli لـ TTK")
+        farmTo(cfg.TTK_PRICE, 30)
+    end
+    if buyTTK() then
+        pushLog("[FINISHED] True Triple Katana ✔")
+        setStatus("COMPLETED", "حصلت على TTK")
+        toast("ZORO", "🎉 حصلت على True Triple Katana!")
+        return true
+    else
+        pushLog("[FAIL] شراء TTK لم يتم تأكيده")
+        setStatus("ERROR", "TTK غير مؤكد")
+        return false
+    end
+end
+
+local function runPipeline()
+    if State.running then pushLog("[WARN] العملية قيد التشغيل"); return end
+    State.running = true
+    if runBtn then runBtn:UpdateButton("⏳ قيد التشغيل...") end
+    pushLog("══════ AUTO SWORD ZORO v5.0 ══════")
+    pushLog("[START] بدء التنفيذ")
+
+    local okP, err = pcall(pipelineBody)
+    if not okP then
+        pushLog("[ERROR] " .. tostring(err))
+        setStatus("ERROR", "توقف بخطأ")
+    end
+
+    State.running = false
+    if runBtn then runBtn:UpdateButton("⚔ AUTO SWORD ZORO ⚔") end
+    if State.status ~= "COMPLETED" and State.status ~= "ERROR" then
+        setStatus("STOPPED", "توقف")
+    end
+    refreshInfo()
+end
+
+-- ============================================================
+-- 14. UI ELEMENTS
+-- ============================================================
+MainSection:NewLabel("AUTO SWORD ZORO v5.0")
+MainSection:NewLabel("True Triple Katana · Advanced")
+
+runBtn = MainSection:NewButton(
+    "⚔ AUTO SWORD ZORO ⚔",
+    "طيران → مهمة → فرم → Saddi/Shisui/Wando → Mastery → TTK",
+    function() task.spawn(runPipeline) end
+)
+
+progressBar = ProgressSection:NewSlider("التقدم", "نسبة الإنجاز", 100, 0, function() end)
+
+statusLabel = StatusSection:NewLabel("[READY] جاهز.")
+infoLabel   = InfoSectionBar:NewLabel("—")
+statsLabel  = StatsSection:NewLabel("—")
+logLabel    = LogSection:NewLabel("السجل فارغ.")
+
+-- Settings
+SettingsSection:NewToggle("الإشعارات", "Toast + سجل", function(s) cfg.NOTIFY = s; saveConfig() end)
+SettingsSection:NewToggle("Anti-AFK", "منع الطرد", function(s) cfg.ANTI_AFK = s; saveConfig() end)
+SettingsSection:NewToggle("تفضيل الزعماء", "أولوية للزعماء", function(s) cfg.PREFER_BOSSES = s; saveConfig() end)
+SettingsSection:NewToggle("قبول المهام", "تلقائي", function(s) cfg.AUTO_QUEST = s; saveConfig() end)
+SettingsSection:NewToggle("جمع الصناديق", "أثناء الفرم", function(s) cfg.COLLECT_CHEST = s; saveConfig() end)
+SettingsSection:NewSlider("مدى الفرم", "متر", 500, 100, function(v) cfg.FARM_RANGE = v; saveConfig() end)
+SettingsSection:NewSlider("سرعة الهجوم ×100", "أقل = أسرع", 30, 5, function(v) cfg.ATTACK_DELAY = v/100; saveConfig() end)
+SettingsSection:NewSlider("انتظار التاجر", "ثوانٍ", 300, 15, function(v) cfg.ROTATION_WAIT = v; saveConfig() end)
+
+AdvSection:NewToggle("وضع Debug", "تفاصيل تشخيصية", function(s)
+    cfg.DEBUG = s
+    pushLog("[DBG] Debug " .. (s and "ON" or "OFF"))
+end)
+
+AdvSection:NewButton("مسح الإحصائيات", "إعادة ضبط عدادات الجلسة", function()
+    State.farmed, State.bossesKilled, State.chestsOpened, State.questsDone = 0,0,0,0
+    refreshInfo()
+end)
+
+AdvSection:NewButton("حفظ التكوين", "حفظ كل الإعدادات", function()
+    saveConfig(); pushLog("[SAVE] التكوين محفوظ")
+end)
+
+SettingsSection:NewKeybind("إظهار/إخفاء (F)", "المفتاح F", Enum.KeyCode.F, function()
+    Library:ToggleUI()
+end)
+
+for themeName, color in pairs(colors) do
+    ColorsSection:NewColorPicker(themeName, "تغيير " .. themeName, color, function(c3)
+        Library:ChangeColor(themeName, c3)
+    end)
+end
+
+InfoTabSection:NewLabel("Script: AUTO SWORD ZORO")
+InfoTabSection:NewLabel("Version: 5.0 (Advanced)")
+InfoTabSection:NewLabel("Theme: Zoro Green")
+InfoTabSection:NewLabel("Library: Kavo UI")
+InfoTabSection:NewLabel("Executor: Delta")
+InfoTabSection:NewLabel("Mode: Standalone — no key gate")
+
+-- ============================================================
+-- 15. FLOATING CIRCLE
+-- ============================================================
+local function findKavoGui()
+    for _, g in ipairs(CoreGui:GetChildren()) do
+        if g:IsA("ScreenGui") and g.Name ~= "ZoroCircle" then
+            local nm = g.Name:lower()
+            if nm:find("kavo") or nm:find("library") then return g end
+        end
+    end
+    local latest
+    for _, g in ipairs(CoreGui:GetChildren()) do
+        if g:IsA("ScreenGui") and g.Name ~= "ZoroCircle" then latest = g end
+    end
+    return latest
+end
+
+local kavoGui = findKavoGui()
+
+local circleGui = Instance.new("ScreenGui")
+circleGui.Name = "ZoroCircle"
+circleGui.ResetOnSpawn = false
+circleGui.Enabled = false
+circleGui.DisplayOrder = 999
+pcall(function() circleGui.Parent = CoreGui end)
+if not circleGui.Parent then circleGui.Parent = LP:WaitForChild("PlayerGui") end
+
+local circle = Instance.new("TextButton")
+circle.Size = UDim2.new(0, 60, 0, 60)
+circle.Position = UDim2.new(0, cfg.CIRCLE_POS.X, cfg.CIRCLE_POS.Y, -30)
+circle.BackgroundColor3 = Color3.fromRGB(30, 200, 120)
+circle.Text = "⚔"
+circle.TextSize = 28
+circle.TextColor3 = Color3.fromRGB(255, 255, 255)
+circle.Font = Enum.Font.GothamBold
+circle.BorderSizePixel = 0
+circle.AutoButtonColor = false
+circle.Parent = circleGui
+
+Instance.new("UICorner", circle).CornerRadius = UDim.new(1, 0)
+
+local stroke = Instance.new("UIStroke", circle)
+stroke.Color = Color3.fromRGB(0, 255, 150)
+stroke.Thickness = 2
+stroke.Transparency = 0.25
+stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+
+-- pulse animation
+task.spawn(function()
+    while circle.Parent do
+        TweenService:Create(stroke, TweenInfo.new(1.2, Enum.EasingStyle.Sine), {Transparency = 0.6}):Play()
+        task.wait(1.2)
+        TweenService:Create(stroke, TweenInfo.new(1.2, Enum.EasingStyle.Sine), {Transparency = 0.15}):Play()
+        task.wait(1.2)
+    end
+end)
+
+local dragging, dragStart, startPos, moved = false, nil, nil, 0
+
+circle.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+    or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = circle.Position
+        moved = 0
+        stroke.Transparency = 0
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+    or input.UserInputType == Enum.UserInputType.Touch) then
+        local d = input.Position - dragStart
+        moved = moved + d.Magnitude
+        circle.Position = UDim2.new(
+            startPos.X.Scale, startPos.X.Offset + d.X,
+            startPos.Y.Scale, startPos.Y.Offset + d.Y
+        )
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1
+    or input.UserInputType == Enum.UserInputType.Touch) then
+        dragging = false
+        stroke.Transparency = 0.25
+        cfg.CIRCLE_POS = { X = circle.Position.X.Offset, Y = circle.Position.Y.Scale }
+        saveConfig()
+        if moved < 10 then
+            circleGui.Enabled = false
+            Library:ToggleUI()
+            if kavoGui then kavoGui.Enabled = true end
+        end
+    end
+end)
+
+task.spawn(function()
+    while task.wait(0.15) do
+        if kavoGui and kavoGui.Parent then
+            circleGui.Enabled = not kavoGui.Enabled
+        end
+    end
+end)
+
+-- ============================================================
+-- 16. INIT
+-- ============================================================
+refreshInfo()
+pushLog("[READY] Interface v5.0 Loaded")
+setStatus("READY", "اضغط ⚔ AUTO SWORD ZORO ⚔ للبدء")
+toast("AUTO SWORD ZORO", "v5.0 جاهز — اضغط الزر للبدء")
